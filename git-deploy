@@ -6,8 +6,10 @@ ini_set('max_execution_time', 0);
 
 require_once VENDOR_DIR . '/autoload.php';
 
-use phpseclib3\Crypt\PublicKeyLoader;
-use phpseclib3\Net\SFTP;
+use phpseclib4\Crypt\PublicKeyLoader;
+use phpseclib4\Exception\BaseException as SftpException;
+use phpseclib4\Exception\FileSystemException as SftpFileSystemException;
+use phpseclib4\Net\SFTP;
 
 $opts = getopt("lr:", ["revert", 'rollback', 'env:', 'maintenance']);
 $list = isset($opts['l']);
@@ -407,18 +409,21 @@ class Terra_Git
 			if (!isset($this->pathsThatExist[$path])) {
 				if ($scheme === 'sftp') {
 					if (!$connection->file_exists($path)) {
-						if (!$connection->mkdir($path)) {
+						try {
+							$connection->mkdir($path);
+						} catch (SftpFileSystemException $e) {
 							// Double check if it was created by another process
 							if (!$connection->is_dir($path)) {
-								$this->output("Failed to create '$path'.");
+								$this->output("Failed to create '$path' ({$e->getMessage()}).");
 								return false;
 							}
-						} else {
-							// the SFTP umask strips the group-write bit; the web server user (group) writes here too -
-							// composer, runtime caches, a staged-deploy agent run as it. Keeps the parent's setgid bit.
-							$connection->chmod(0775 | ((int) $connection->fileperms(dirname($path)) & 02000), $path);
-							$this->output("Created directory '$path'.");
+							$this->pathsThatExist[$path] = true;
+							continue;
 						}
+						// the SFTP umask strips the group-write bit; the web server user (group) writes here too -
+						// composer, runtime caches, a staged-deploy agent run as it. Keeps the parent's setgid bit.
+						$connection->chmod($path, 0775 | ($connection->fileperms(dirname($path)) & 02000));
+						$this->output("Created directory '$path'.");
 					}
 					$this->pathsThatExist[$path] = true;
 				} else {
@@ -679,8 +684,7 @@ class Terra_Git
 		$useMaintenance = $server['maintenanceMode'] && !$isFirstTimeDeploy && (count($filesToUpload) > 0 or count($filesToDelete) > 0);
 		$turnOnMaintenance = function () use (&$maintenanceModeTurnedOn, $server, $connection, $indexPath, $maintenancePath, $tmpIndexPath): void {
 			if ($server['scheme'] === 'sftp') {
-				$connection->rename($indexPath, $tmpIndexPath);
-				$connection->rename($maintenancePath, $indexPath);
+				$this->sftpRenamePair($connection, [$indexPath, $tmpIndexPath], [$maintenancePath, $indexPath]);
 			} else {
 				ftp_rename($connection, $indexPath, $tmpIndexPath);
 				ftp_rename($connection, $maintenancePath, $indexPath);
@@ -701,8 +705,7 @@ class Terra_Git
 				$connection = $this->connect($server);
 			}
 			if ($server['scheme'] === 'sftp') {
-				$connection->rename($indexPath, $maintenancePath);
-				$connection->rename($tmpIndexPath, $indexPath);
+				$this->sftpRenamePair($connection, [$indexPath, $maintenancePath], [$tmpIndexPath, $indexPath]);
 			} else {
 				ftp_rename($connection, $indexPath, $maintenancePath);
 				ftp_rename($connection, $tmpIndexPath, $indexPath);
@@ -752,7 +755,7 @@ class Terra_Git
 
 			foreach ($filesToDelete as $file) {
 				if ($server['scheme'] === 'sftp') {
-					$connection->delete($file);
+					$connection->delete($file); // recursive (the default) returns quietly when the file is already gone
 				} else {
 					@ftp_delete($connection, $file);
 				}
@@ -864,8 +867,7 @@ class Terra_Git
 		$revision = $this->getRemoteRevisionContent($connection, 'REVISION', 'sftp');
 		// the agent's record of the live files - REVISION lags behind when a deploy stopped after its switch (composer
 		// install); trusted only when its release continues from REVISION, a later plain deploy leaves it stale
-		$current = $connection->get(self::STAGE_DIR . '/current');
-		$current = is_string($current) ? trim($current) : '';
+		$current = trim($this->readRemoteFile($connection, self::STAGE_DIR . '/current') ?? '');
 		if ($current !== '' && $current !== $revision && ($this->readStagedManifest($connection, $current)['from'] ?? null) === $revision) {
 			$revision = $current;
 		}
@@ -884,8 +886,7 @@ class Terra_Git
 		$maintenanceLeftUp = $connection->file_exists($tmpIndexPath);
 		$maintenanceOn = $maintenanceLeftUp;
 		if (!$maintenanceOn && $server['maintenanceMode']) {
-			$connection->rename($indexPath, $tmpIndexPath);
-			$connection->rename($maintenancePath, $indexPath);
+			$this->sftpRenamePair($connection, [$indexPath, $tmpIndexPath], [$maintenancePath, $indexPath]);
 			$maintenanceOn = true;
 			$this->output('Maintenance mode turned ON');
 		}
@@ -896,8 +897,7 @@ class Terra_Git
 			if (!$connection->isConnected()) {
 				$connection = $this->connect($server);
 			}
-			$connection->rename($indexPath, $maintenancePath);
-			$connection->rename($tmpIndexPath, $indexPath);
+			$this->sftpRenamePair($connection, [$indexPath, $maintenancePath], [$tmpIndexPath, $indexPath]);
 			$this->output('Maintenance mode turned OFF');
 		};
 
@@ -942,9 +942,53 @@ class Terra_Git
 	 */
 	private function readStagedManifest($connection, string $revision): ?array
 	{
-		$json = $connection->get(self::STAGE_DIR . "/$revision/manifest.json");
-		$manifest = is_string($json) ? json_decode($json, true) : null;
+		$json = $this->readRemoteFile($connection, self::STAGE_DIR . "/$revision/manifest.json");
+		$manifest = $json !== null ? json_decode($json, true) : null;
 		return is_array($manifest) ? $manifest : null;
+	}
+
+
+	/**
+	 * Two SFTP renames as one step (the maintenance page swap): when the second fails, the first is undone, so the site
+	 * is not left without its index.php unless the undo fails too (then the error names the renames that fix it by hand).
+	 * @param array{string, string} $first from, to
+	 * @param array{string, string} $second from, to
+	 * @throws Exception when the swap failed
+	 */
+	private function sftpRenamePair($connection, array $first, array $second): void
+	{
+		try {
+			$connection->rename($first[0], $first[1]);
+		} catch (SftpException $e) {
+			throw new Exception("Maintenance page swap failed at '{$first[0]}' -> '{$first[1]}' ({$e->getMessage()}); check both files on the server.", 0, $e);
+		}
+		try {
+			$connection->rename($second[0], $second[1]);
+		} catch (SftpException $e) {
+			try {
+				$connection->rename($first[1], $first[0]);
+				$undo = "'{$first[1]}' renamed back to '{$first[0]}'";
+			} catch (SftpException $undoError) {
+				// either rename gives the site its index back: the second one as intended, the first one as before
+				$undo = "the undo failed too ({$undoError->getMessage()}) - '{$first[0]}' MAY BE MISSING, check the server;"
+					. " if it is, rename '{$second[0]}' -> '{$second[1]}' or '{$first[1]}' -> '{$first[0]}' by hand";
+			}
+			throw new Exception("Maintenance page swap failed ({$second[0]} -> {$second[1]}: {$e->getMessage()}); $undo.", 0, $e);
+		}
+	}
+
+
+	/**
+	 * Reads a server file over SFTP.
+	 * @return string|null null when the file does not exist or cannot be read
+	 */
+	private function readRemoteFile($connection, string $remoteFile): ?string
+	{
+		try {
+			return $connection->get($remoteFile);
+		} catch (SftpFileSystemException) {
+			return null;
+		}
 	}
 
 
@@ -1145,7 +1189,7 @@ class Terra_Git
 
 	/**
 	 * Runs a shell command in the server's sshPath over the SFTP connection's SSH session.
-	 * @return array{string, int|false} output (stderr included) and exit status
+	 * @return array{string, int|null} output (stderr included) and exit status (null when the server sent none)
 	 */
 	private function sshExec($connection, array $server, string $command): array
 	{
@@ -1190,7 +1234,13 @@ class Terra_Git
 		}
 		for ($attempt = 1; ; $attempt++) {
 			if ($scheme === 'sftp') {
-				$uploaded = $connection->put($remoteFile, $localPath, SFTP::SOURCE_LOCAL_FILE);
+				try {
+					$connection->put($remoteFile, $localPath, SFTP::SOURCE_LOCAL_FILE);
+					$uploaded = true;
+				} catch (SftpException $e) {
+					$this->output("SFTP error: {$e->getMessage()}");
+					$uploaded = false;
+				}
 			} else {
 				// Always use BINARY mode - ASCII mode corrupts large minified files (e.g. xlsx.full.min.js)
 				$uploaded = @ftp_put($connection, $remoteFile, $localPath, FTP_BINARY);
@@ -1214,8 +1264,13 @@ class Terra_Git
 	 */
 	private function writeRemoteFile($connection, string $remoteFile, string $content): void
 	{
-		if (!$this->mkdir($connection, $remoteFile, 'sftp') || !$connection->put($remoteFile, $content)) {
+		if (!$this->mkdir($connection, $remoteFile, 'sftp')) {
 			throw new Exception("Cannot write $remoteFile on the server.");
+		}
+		try {
+			$connection->put($remoteFile, $content);
+		} catch (SftpException $e) {
+			throw new Exception("Cannot write $remoteFile on the server: {$e->getMessage()}", 0, $e);
 		}
 	}
 
@@ -1284,7 +1339,7 @@ class Terra_Git
 				// `pass` doubles as the key passphrase; empty string = unencrypted key.
 				$credential = PublicKeyLoader::load(
 					file_get_contents($server['privateKeyPath']),
-					$server['pass'] !== '' ? $server['pass'] : false,
+					$server['pass'] !== '' ? $server['pass'] : null,
 				);
 			} else {
 				$credential = $server['pass'];
@@ -1292,8 +1347,10 @@ class Terra_Git
 			if (!$connection->login($server['user'], $credential)) {
 				throw new Exception("Could not login to {$server['host']} via SFTP (Tried to login as {$server['user']}).");
 			}
-			if (!$connection->chdir($server['path'])) {
-				throw new Exception("Could not change the SFTP directory to {$server['path']}.");
+			try {
+				$connection->chdir($server['path']);
+			} catch (SftpFileSystemException $e) {
+				throw new Exception("Could not change the SFTP directory to {$server['path']}.", 0, $e);
 			}
 			$this->currentPath = $server['path'];
 		} else {
@@ -1330,21 +1387,27 @@ class Terra_Git
 	function rmdirr($handle, string $path, string $scheme, bool $rmDir = false, int $level = 1): bool
 	{
 		if ($scheme === 'sftp') {
-			$list = $handle->nlist($path);
-			if ($list !== false) {
-				foreach ($list as $value) {
-					$baseName = basename($value);
-					if ($baseName === '.' || $baseName === '..') continue;
-					$fullPath = $path . '/' . $baseName;
-					if ($handle->is_dir($fullPath)) {
-						$this->rmdirr($handle, $fullPath, $scheme, true, $level + 1);
-					} else {
-						$handle->delete($fullPath);
-					}
+			try {
+				$list = $handle->nlist($path);
+			} catch (SftpFileSystemException) {
+				$list = []; // the directory does not exist (yet)
+			}
+			foreach ($list as $value) {
+				$baseName = basename($value);
+				if ($baseName === '.' || $baseName === '..') continue;
+				$fullPath = $path . '/' . $baseName;
+				if ($handle->is_dir($fullPath)) {
+					$this->rmdirr($handle, $fullPath, $scheme, true, $level + 1);
+				} else {
+					$handle->delete($fullPath);
 				}
 			}
 			if ($rmDir && $level > 1) {
-				return $handle->rmdir($path);
+				try {
+					$handle->rmdir($path);
+				} catch (SftpFileSystemException) {
+					return false;
+				}
 			}
 		} else {
 			if (!@ftp_delete($handle, $path)) {
@@ -1374,9 +1437,14 @@ class Terra_Git
 		$mode = 0777;
 		foreach ($items as $path) {
 			if ($scheme === 'sftp') {
-				if (!$connection->chmod($mode, $path)) {
-					$connection->mkdir($path);
-					$connection->chmod($mode, $path);
+				try {
+					if (!$connection->file_exists($path)) {
+						$connection->mkdir($path);
+					}
+					$connection->chmod($path, $mode);
+				} catch (SftpFileSystemException $e) {
+					// e.g. a directory the web server user created - the deploy goes on, as with FTP
+					$this->output("Cannot create or chmod $path ({$e->getMessage()})");
 				}
 			} else {
 				if (!@ftp_chmod($connection, $mode, $path)) {
@@ -1395,8 +1463,8 @@ class Terra_Git
 	function getRemoteRevisionContent($connection, string $filename = 'REVISION', string $scheme = 'ftp'): ?string
 	{
 		if ($scheme === 'sftp') {
-			$content = $connection->get($filename);
-			return $content !== false ? trim($content) : null;
+			$content = $this->readRemoteFile($connection, $filename);
+			return $content !== null ? trim($content) : null;
 		} else {
 			$tmpFile = tmpfile();
 			$ret = NULL;

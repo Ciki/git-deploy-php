@@ -12,7 +12,7 @@ Requirements
 ------------
 
 - PHP 8.1+
-- [phpseclib/phpseclib](https://github.com/phpseclib/phpseclib) `~3.0` (only needed for SFTP). Installed automatically when you require this package via Composer.
+- [phpseclib/phpseclib](https://github.com/phpseclib/phpseclib) `^4.0` (only needed for SFTP). Installed automatically when you require this package via Composer.
 
 Installation
 ------------
@@ -22,6 +22,12 @@ Via Composer:
     composer require --dev ciki/git-deploy-php
 
 or simply drop the `git-deploy` script into your project root. The script expects to live in the **project root** - it resolves `.gitdeploy/` (config) and `vendor/` (autoloader, for SFTP) relative to its own location. For the [staged deploy](#staged-deploy) put `git-deploy-agent.php` next to it.
+
+**Upgrading from phpseclib 3** (this package required `~3.0` until 2026-12): the script uses the `phpseclib4`
+namespace, so the copy in your project root must be replaced together with the update - an old copy with phpseclib 4
+installed fails with `Class "phpseclib3\Net\SFTP" not found`, the new one with phpseclib 3 on `phpseclib4`. Run
+`composer update ciki/git-deploy-php -W` (raise or drop a direct `phpseclib/phpseclib: ^3.0` requirement first), then
+copy `vendor/ciki/git-deploy-php/git-deploy` (and `git-deploy-agent.php`) to the project root again and do one real deploy.
 
 Usage
 -----
